@@ -2,8 +2,11 @@ package clusterapi
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
+	bitslib "math/bits"
+	"net/netip"
 	"reflect"
 	"regexp"
 	"strings"
@@ -317,8 +320,40 @@ func delegateRouteName(infraID, cidr string) string {
 	return fmt.Sprintf("%s-rt-delegate-%s", infraID, strings.NewReplacer(".", "-", "/", "-").Replace(cidr))
 }
 
-// ensureVPCSubnetDelegateRoutes adds a delegate route for every VPC subnet CIDR to the
-// cluster routing table, in the zone of the default route.
+// summarizeCIDRs returns the smallest single IPv4 CIDR that covers all of the given CIDRs.
+// The result can include addresses that are in none of the inputs.
+func summarizeCIDRs(cidrs []string) (netip.Prefix, error) {
+	var lowest, highest uint32
+	for i, cidr := range cidrs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", cidr, err)
+		}
+		if !prefix.Addr().Is4() {
+			return netip.Prefix{}, fmt.Errorf("CIDR %q is not IPv4", cidr)
+		}
+		prefix = prefix.Masked()
+		first := binary.BigEndian.Uint32(prefix.Addr().AsSlice())
+		last := first | (math.MaxUint32 >> prefix.Bits())
+		if i == 0 || first < lowest {
+			lowest = first
+		}
+		if i == 0 || last > highest {
+			highest = last
+		}
+	}
+
+	// The shared leading bits of the lowest and highest address are the covering prefix.
+	bits := bitslib.LeadingZeros32(lowest ^ highest)
+	var addr [4]byte
+	binary.BigEndian.PutUint32(addr[:], lowest)
+	return netip.PrefixFrom(netip.AddrFrom4(addr), bits).Masked(), nil
+}
+
+// ensureVPCSubnetDelegateRoutes adds a delegate route to the cluster routing table, in the
+// zone of the default route, that covers all of the VPC subnet CIDRs. The CIDRs are
+// summarized into one route so that the number of routes does not grow with the number
+// of subnets, since each zone has a limited number of routes.
 func ensureVPCSubnetDelegateRoutes(ctx context.Context, in clusterapi.InfraReadyInput, cluster *capibm.IBMPowerVSCluster, vpcRegion string) error {
 	rtName := fmt.Sprintf("%s-rt", in.InfraID)
 	var rtID string
@@ -344,11 +379,26 @@ func ensureVPCSubnetDelegateRoutes(ctx context.Context, in clusterapi.InfraReady
 	if err != nil {
 		return err
 	}
+	var cidrs []string
 	for _, subnet := range subnets {
-		cidr := ptr.Deref(subnet.Ipv4CIDRBlock, "")
-		if cidr == "" {
-			continue
+		if cidr := ptr.Deref(subnet.Ipv4CIDRBlock, ""); cidr != "" {
+			cidrs = append(cidrs, cidr)
 		}
+	}
+	if len(cidrs) == 0 {
+		return nil
+	}
+
+	// A summary of /0 would cover the default route's destination, so keep the CIDRs separate.
+	summary, err := summarizeCIDRs(cidrs)
+	if err != nil {
+		return err
+	}
+	if summary.Bits() > 0 {
+		cidrs = []string{summary.String()}
+	}
+
+	for _, cidr := range cidrs {
 		routeName := delegateRouteName(in.InfraID, cidr)
 		created, err := in.InstallConfig.PowerVS.EnsureVPCRoutingTableDelegateRoute(ctx, cluster.Status.VPC.ID, vpcRegion, rtID, routeName, cidr, zone)
 		if err != nil {
